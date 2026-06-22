@@ -53,9 +53,16 @@ type endpointConnectionMsg struct {
 }
 
 type browseChildrenMsg struct {
+	ParentKey    string
 	ParentNodeID string
 	Children     []opcua.AddressNode
 	Err          error
+}
+
+type lookupNodeMsg struct {
+	NodeID string
+	Node   opcua.AddressNode
+	Err    error
 }
 
 type selectedValueSubscribedMsg struct {
@@ -91,6 +98,9 @@ type Model struct {
 	connectedRequest    opcua.ConnectRequest
 	connectionModalOpen bool
 	connectionInput     textinput.Model
+	lookupPromptOpen    bool
+	lookupInput         textinput.Model
+	lookupError         string
 	usernameInput       textinput.Model
 	passwordInput       textinput.Model
 	credentialFocus     int
@@ -123,6 +133,10 @@ func NewModel(deps Dependencies) Model {
 	passwordInput.EchoMode = textinput.EchoPassword
 	passwordInput.EchoCharacter = '•'
 
+	lookupInput := textinput.New()
+	lookupInput.Placeholder = "ns=2;s=Pump.Speed"
+	lookupInput.Prompt = ""
+
 	details := defaultNodeDetailsLines()
 
 	if deps.Launch.Endpoint != "" {
@@ -147,6 +161,7 @@ func NewModel(deps Dependencies) Model {
 		connection:          connection,
 		connectionModalOpen: true,
 		connectionInput:     connectionInput,
+		lookupInput:         lookupInput,
 		usernameInput:       usernameInput,
 		passwordInput:       passwordInput,
 		addressSpace:        NewAddressSpace(),
@@ -172,6 +187,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 	case tea.KeyMsg:
+		if m.lookupPromptOpen {
+			updated, cmd := m.updateLookupPrompt(msg)
+			return updated, tea.Batch(toastCmd, cmd)
+		}
 		if m.connectionModalActive() {
 			updated, cmd := m.updateConnectionModal(msg)
 			return updated, tea.Batch(toastCmd, cmd)
@@ -183,6 +202,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showHelp = !m.showHelp
 		case "esc":
 			m.showHelp = false
+		case "g":
+			if !m.connection.View().Connected {
+				m.statusLine = "Read-Only Mode · connect before Direct NodeId Lookup"
+			} else {
+				m.lookupPromptOpen = true
+				m.lookupError = ""
+				m.lookupInput.Focus()
+			}
 		case "c":
 			if m.connection.View().Connected {
 				m.statusLine = "Read-Only Mode · already connected"
@@ -263,6 +290,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(toastCmd, m.pushConnectionSuccessToast(msg.Request), m.startBrowse("i=85"))
 	case browseChildrenMsg:
 		m.applyBrowseResult(msg)
+	case lookupNodeMsg:
+		return m.applyLookupNode(msg)
 	case selectedValueSubscribedMsg:
 		return m.applySelectedValueSubscribed(msg)
 	case selectedValueMsg:
@@ -300,6 +329,8 @@ func (m Model) View() string {
 		modalTop := 6
 		modalMaxHeight := len(strings.Split(body, "\n")) - modalTop - 1
 		body = overlayCentered(body, m.connectionModalView(innerWidth, modalMaxHeight), innerWidth, modalTop)
+	} else if m.lookupPromptOpen {
+		body = overlayCentered(body, m.lookupPromptView(innerWidth), innerWidth, 6)
 	}
 	return m.toasts.Overlay(m.frame(body))
 }
@@ -332,6 +363,25 @@ func overlayCentered(base string, overlay string, width int, top int) string {
 
 func (m Model) connectionModalActive() bool {
 	return m.connectionModalOpen && !m.connection.View().Connected
+}
+
+func (m Model) lookupPromptView(width int) string {
+	modalWidth := clamp(width*2/3, 50, 82)
+	style := modalStyle.Width(modalWidth)
+	contentWidth := modalWidth - style.GetHorizontalFrameSize()
+	input := m.lookupInput
+	input.Width = contentWidth
+	lines := []string{
+		panelTitleStyle.Render("Direct NodeId Lookup"),
+		mutedStyle.Render("Enter a canonical OPC UA NodeId, then press Enter."),
+		labelStyle.Render("NodeId"),
+		ansi.Truncate(input.View(), contentWidth, "…"),
+	}
+	if m.lookupError != "" {
+		lines = append(lines, "", "Lookup failed: "+m.lookupError)
+	}
+	lines = append(lines, "", footerStyle.Render("Enter lookup · Esc cancel"))
+	return style.Render(lipgloss.JoinVertical(lipgloss.Left, lines...))
 }
 
 func (m Model) connectionModalView(width int, maxHeight int) string {
@@ -622,6 +672,58 @@ func (m Model) updateConnectionModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m Model) updateLookupPrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c", "q":
+		return m, tea.Quit
+	case "esc":
+		m.lookupPromptOpen = false
+		m.lookupError = ""
+		return m, nil
+	case "enter":
+		nodeID := strings.TrimSpace(m.lookupInput.Value())
+		if nodeID == "" {
+			m.lookupError = "NodeId is required"
+			m.statusLine = "Read-Only Mode · Direct NodeId Lookup failed"
+			return m, nil
+		}
+		if m.client == nil {
+			m.lookupError = "OPC UA client is unavailable"
+			m.statusLine = "Read-Only Mode · Direct NodeId Lookup failed"
+			return m, nil
+		}
+		m.lookupError = ""
+		m.statusLine = "Read-Only Mode · looking up NodeId"
+		return m, lookupNodeCmd(m.client, nodeID)
+	}
+	var cmd tea.Cmd
+	m.lookupInput, cmd = m.lookupInput.Update(msg)
+	return m, cmd
+}
+
+func (m Model) applyLookupNode(msg lookupNodeMsg) (tea.Model, tea.Cmd) {
+	if msg.Err != nil {
+		log.Printf("direct NodeId lookup failed: nodeID=%s error=%v", msg.NodeID, msg.Err)
+		m.lookupError = msg.Err.Error()
+		m.statusLine = "Read-Only Mode · Direct NodeId Lookup failed"
+		return m, nil
+	}
+	key := m.addressSpace.AddLookupResult(msg.Node)
+	visible := m.addressSpace.View()
+	for i, item := range visible {
+		if item.Key == key {
+			m.selectedTree = i
+			break
+		}
+	}
+	m.ensureSelectedTreeVisible(len(visible), m.addressTreePageSize(m.mainPanelHeight()))
+	m.lookupPromptOpen = false
+	m.lookupError = ""
+	m.focus = focusTree
+	m.statusLine = "Read-Only Mode · Direct NodeId Lookup succeeded"
+	return m, m.selectNode(msg.Node)
+}
+
 func (m *Model) processConnectionRequests(requests []ServerConnectionRequest) tea.Cmd {
 	view := m.connection.View()
 	m.statusLine = connectionStatusLine(view)
@@ -767,8 +869,20 @@ func (m Model) addressSpaceLines(panelHeight int) []string {
 	visible := m.addressSpace.View()
 	lines := make([]string, 0, len(visible)+4)
 	treeLines := m.visibleTreeWindow(visible, m.addressTreePageSize(panelHeight))
+	previousSection := ""
+	if m.treeScroll > 0 && m.treeScroll < len(visible) {
+		previousSection = visible[m.treeScroll-1].Section
+	}
 	for i, item := range treeLines {
 		visibleIndex := m.treeScroll + i
+		if item.Section != previousSection {
+			if item.Section == "lookup" {
+				lines = append(lines, labelStyle.Render("Lookup Results"))
+			} else {
+				lines = append(lines, labelStyle.Render("Objects"))
+			}
+			previousSection = item.Section
+		}
 		indent := strings.Repeat("  ", item.Depth)
 		marker := " "
 		if visibleIndex == m.selectedTree && m.focus == focusTree {
@@ -797,7 +911,7 @@ func (m Model) addressSpaceLines(panelHeight int) []string {
 	if !m.connection.View().Connected {
 		lines = append(lines, mutedStyle.Render("  Open Connection Modal to connect"))
 	}
-	lines = append(lines, "", labelStyle.Render("Search")+": indexed Objects nodes")
+	lines = append(lines, "", labelStyle.Render("Lookup")+": g Direct NodeId")
 	if m.launch.Endpoint != "" {
 		lines = append(lines, "", labelStyle.Render("Endpoint")+": "+m.launch.Endpoint)
 	}
@@ -820,7 +934,7 @@ func (m Model) footer(width int) string {
 	if m.hasEndpointSelection() {
 		rightHint = "↑/↓ endpoint · Enter connect · ? help · q quit"
 	} else if m.focus == focusTree && m.connection.View().Connected {
-		rightHint = "↑/↓ node · Enter expand · w watch · ← collapse · ? help · q quit"
+		rightHint = "↑/↓ node · Enter expand · g lookup · w watch · ? help · q quit"
 	} else if m.focus == focusWatchlist {
 		rightHint = "↑/↓ scroll Watchlist · Tab focus · ? help · q quit"
 	}
@@ -867,7 +981,7 @@ func (m Model) helpView() string {
 			panelTitleStyle.Render("Help"),
 			"↑/↓ or j/k  Move selection",
 			"Enter       Connect/expand Address Space node",
-			"/           Search indexed Objects nodes",
+			"g           Direct NodeId Lookup",
 			"w           Add Variable Node to Watchlist",
 			"s           Export Snapshot",
 			"d           Export Diagnostics Bundle",
@@ -901,14 +1015,25 @@ func connectEndpointCmd(client opcua.Client, request opcua.ConnectRequest) tea.C
 	}
 }
 
-func browseChildrenCmd(client opcua.Client, parentNodeID string) tea.Cmd {
+func browseChildrenCmd(client opcua.Client, parentKey string, parentNodeID string) tea.Cmd {
 	return func() tea.Msg {
 		log.Printf("address space browse started: parentNodeID=%s", parentNodeID)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
 		children, err := client.BrowseChildren(ctx, parentNodeID)
-		return browseChildrenMsg{ParentNodeID: parentNodeID, Children: children, Err: err}
+		return browseChildrenMsg{ParentKey: parentKey, ParentNodeID: parentNodeID, Children: children, Err: err}
+	}
+}
+
+func lookupNodeCmd(client opcua.Client, nodeID string) tea.Cmd {
+	return func() tea.Msg {
+		log.Printf("direct NodeId lookup started: nodeID=%s", nodeID)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		node, err := client.LookupNode(ctx, nodeID)
+		return lookupNodeMsg{NodeID: nodeID, Node: node, Err: err}
 	}
 }
 
@@ -1035,28 +1160,29 @@ func (m *Model) expandSelectedNode() tea.Cmd {
 		return nil
 	}
 	item := visible[m.selectedTree]
-	needsFetch := m.addressSpace.Toggle(item.Node.NodeID)
+	needsFetch := m.addressSpace.Toggle(item.Key)
 	if needsFetch {
 		m.statusLine = "Read-Only Mode · browsing Address Space"
-		return browseChildrenCmd(m.client, item.Node.NodeID)
+		return browseChildrenCmd(m.client, item.Key, item.Node.NodeID)
 	}
 	return nil
 }
 
 func (m *Model) startBrowse(nodeID string) tea.Cmd {
-	m.addressSpace.MarkLoading(nodeID)
+	key := "objects:" + nodeID
+	m.addressSpace.MarkLoading(key)
 	if nodeID == "i=85" {
 		m.statusLine = "Read-Only Mode · Loading Objects Address Space…"
 	} else {
 		m.statusLine = "Read-Only Mode · browsing Address Space"
 	}
-	return browseChildrenCmd(m.client, nodeID)
+	return browseChildrenCmd(m.client, key, nodeID)
 }
 
 func (m *Model) collapseSelectedNode() {
 	visible := m.addressSpace.View()
 	if m.selectedTree >= 0 && m.selectedTree < len(visible) {
-		m.addressSpace.Collapse(visible[m.selectedTree].Node.NodeID)
+		m.addressSpace.Collapse(visible[m.selectedTree].Key)
 	}
 }
 
@@ -1182,7 +1308,7 @@ func (m Model) snapshotMarkdown(watched []session.VariableNodeInspection) string
 	appendMarkdownField(&b, "Authentication", string(m.connectedRequest.AuthType))
 	b.WriteString("\n## Watchlist\n")
 	for _, item := range watched {
-		b.WriteString("\n### "+markdownText(item.Node.DisplayName)+"\n\n")
+		b.WriteString("\n### " + markdownText(item.Node.DisplayName) + "\n\n")
 		appendMarkdownField(&b, "NodeId", item.Node.NodeID)
 		appendMarkdownField(&b, "NodeClass", item.Node.NodeClass)
 		if item.Value.Value == "" {
@@ -1220,11 +1346,11 @@ func markdownText(value string) string {
 }
 
 func (m *Model) applyBrowseResult(msg browseChildrenMsg) {
-	m.addressSpace.ApplyChildren(msg.ParentNodeID, msg.Children, msg.Err)
+	m.addressSpace.ApplyChildren(msg.ParentKey, msg.Children, msg.Err)
 	if msg.Err != nil {
 		log.Printf("address space browse failed: parentNodeID=%s error=%v", msg.ParentNodeID, msg.Err)
 		m.statusLine = "Read-Only Mode · browse failed"
-		if node, ok := m.addressSpace.Node(msg.ParentNodeID); ok {
+		if node, ok := m.addressSpace.Node(msg.ParentKey); ok {
 			m.details = append(nodeDetailLines(node), "", "Browse failed.", msg.Err.Error())
 		}
 		return
@@ -1232,7 +1358,7 @@ func (m *Model) applyBrowseResult(msg browseChildrenMsg) {
 
 	m.ensureSelectedTreeVisible(len(m.addressSpace.View()), m.addressTreePageSize(m.mainPanelHeight()))
 	m.statusLine = fmt.Sprintf("Read-Only Mode · browsed %d child node(s)", len(msg.Children))
-	if node, ok := m.addressSpace.Node(msg.ParentNodeID); ok {
+	if node, ok := m.addressSpace.Node(msg.ParentKey); ok {
 		m.details = append(nodeDetailLines(node), "", fmt.Sprintf("Children loaded: %d", len(msg.Children)))
 	}
 }
