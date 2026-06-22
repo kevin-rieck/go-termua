@@ -37,9 +37,15 @@ TermUA will automatically query the server to discover available endpoints and s
 
 ![Endpoint Discovery](assets/endpoint-discovery.gif)
 
-Select your preferred endpoint and authentication method (Anonymous or Username/Password).
+Select your preferred endpoint and authentication method (Anonymous, Username/Password, or Certificate when advertised).
 
 ![Connection Modal](assets/connection-modal.gif)
+
+For secure endpoints, TermUA automatically creates and reuses a client application certificate in its app config directory. If your OPC-UA server rejects the secure channel until the client certificate is trusted, press `Ctrl+O` to open the certificate folder, trust `client-cert.pem` in the server, and retry. Sites with managed certificates can override the generated files with:
+
+```bash
+termua --client-certificate ./client-cert.pem --client-private-key ./client-key.pem opc.tcp://localhost:4840
+```
 
 *Connection errors are handled gracefully with non-blocking toast notifications.*
 
