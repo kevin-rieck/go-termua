@@ -50,6 +50,8 @@ Select your preferred endpoint and authentication method (Anonymous or Username/
 Navigate the Address Space tree using your arrow keys or vim-like bindings (`j`/`k`). 
 Press `Enter` or `l` to expand objects and browse their children.
 
+If you already know a node's canonical OPC-UA NodeId, press `g` to open Direct NodeId Lookup and inspect it without browsing to it first.
+
 As you navigate, the right pane will automatically display detailed metadata about the selected variable node, including its Access Level, Data Type, and Description.
 
 ### The Watchlist & Subscriptions
@@ -72,6 +74,7 @@ Use `Tab` to switch focus between the Address Space tree, the Inspection pane, a
 | `Up/Down` or `k/j` | Navigate lists and tree nodes |
 | `Right/Enter` or `l` | Expand tree node / Select item |
 | `Left` or `h` | Collapse tree node |
+| `g` | Direct NodeId Lookup |
 | `w` | Add selected node to Watchlist |
 | `s` | Export snapshot of current data |
 | `?` | Toggle help menu |

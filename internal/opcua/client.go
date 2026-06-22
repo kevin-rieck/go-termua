@@ -20,6 +20,7 @@ import (
 type Client interface {
 	DiscoverEndpoints(ctx context.Context, endpoint string) ([]Endpoint, error)
 	Connect(ctx context.Context, request ConnectRequest) error
+	LookupNode(ctx context.Context, nodeID string) (AddressNode, error)
 	BrowseChildren(ctx context.Context, nodeID string) ([]AddressNode, error)
 	ReadNodeDetails(ctx context.Context, nodeID string) (NodeDetails, error)
 	SubscribeValue(ctx context.Context, nodeID string) (<-chan LiveValue, ValueSubscription, error)
@@ -164,6 +165,53 @@ func (c *gopcuaClient) Connect(ctx context.Context, request ConnectRequest) erro
 	}
 	c.client = client
 	return nil
+}
+
+func (c *gopcuaClient) LookupNode(ctx context.Context, nodeID string) (AddressNode, error) {
+	parsedNodeID, err := ua.ParseNodeID(nodeID)
+	if err != nil {
+		return AddressNode{}, fmt.Errorf("invalid NodeId syntax: %w", err)
+	}
+	if c.client == nil {
+		return AddressNode{}, ua.StatusBadServerNotConnected
+	}
+
+	log.Printf("opcua: LookupNode request nodeID=%s", nodeID)
+	attrs, err := c.client.Node(parsedNodeID).Attributes(ctx,
+		ua.AttributeIDDisplayName,
+		ua.AttributeIDBrowseName,
+		ua.AttributeIDNodeClass,
+	)
+	if err != nil {
+		log.Printf("opcua: LookupNode failed nodeID=%s error=%v", nodeID, err)
+		return AddressNode{}, err
+	}
+	if len(attrs) < 3 {
+		return AddressNode{}, fmt.Errorf("lookup failed: incomplete attributes")
+	}
+	for _, attr := range attrs {
+		if attr == nil || attr.Status != ua.StatusOK {
+			if attr != nil {
+				return AddressNode{}, fmt.Errorf("lookup failed: %s", attr.Status)
+			}
+			return AddressNode{}, fmt.Errorf("lookup failed: missing attribute")
+		}
+	}
+	node := AddressNode{NodeID: parsedNodeID.String()}
+	if attrs[0].Value != nil {
+		node.DisplayName = localizedTextValue(attrs[0].Value.Value())
+	}
+	if attrs[1].Value != nil {
+		node.BrowseName = qualifiedNameValue(attrs[1].Value.Value())
+	}
+	if attrs[2].Value != nil {
+		node.NodeClass = nodeClassName(ua.NodeClass(attrs[2].Value.Int()).String())
+	}
+	if node.DisplayName == "" {
+		node.DisplayName = node.NodeID
+	}
+	log.Printf("opcua: LookupNode response nodeID=%s nodeClass=%s", node.NodeID, node.NodeClass)
+	return node, nil
 }
 
 func (c *gopcuaClient) BrowseChildren(ctx context.Context, nodeID string) ([]AddressNode, error) {
@@ -397,6 +445,26 @@ func localizedTextValue(value any) string {
 		return v.Text
 	case ua.LocalizedText:
 		return v.Text
+	default:
+		return fmt.Sprint(value)
+	}
+}
+
+func qualifiedNameValue(value any) string {
+	switch v := value.(type) {
+	case *ua.QualifiedName:
+		if v == nil {
+			return ""
+		}
+		if v.NamespaceIndex != 0 {
+			return fmt.Sprintf("%d:%s", v.NamespaceIndex, v.Name)
+		}
+		return v.Name
+	case ua.QualifiedName:
+		if v.NamespaceIndex != 0 {
+			return fmt.Sprintf("%d:%s", v.NamespaceIndex, v.Name)
+		}
+		return v.Name
 	default:
 		return fmt.Sprint(value)
 	}

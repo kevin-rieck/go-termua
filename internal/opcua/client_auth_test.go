@@ -6,6 +6,19 @@ import (
 	"testing"
 )
 
+func TestClientLookupNodeRejectsInvalidNodeIDSyntax(t *testing.T) {
+	client := &gopcuaClient{}
+
+	_, err := client.LookupNode(context.Background(), "ns=x;s=Pump.Speed")
+
+	if err == nil {
+		t.Fatal("expected invalid NodeId syntax error")
+	}
+	if !strings.Contains(err.Error(), "invalid NodeId syntax") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestClientConnectRejectsSecureEndpointWithoutCertificateAndKey(t *testing.T) {
 	client := &gopcuaClient{}
 

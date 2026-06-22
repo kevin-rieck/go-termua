@@ -83,3 +83,11 @@ _Avoid_: Profile, bookmark, credential
 **Endpoint Discovery**:
 The step where the OPC UA Client TUI asks an OPC UA Server for its advertised connection endpoints before a Server Connection is established.
 _Avoid_: Endpoint browsing, connection browsing
+
+**Direct NodeId Lookup**:
+A way to inspect a node by entering its exact NodeId, without relying on Address Space browsing or indexed search.
+_Avoid_: search by NodeId, node jump, quick open
+
+**Lookup Results**:
+Nodes found through Direct NodeId Lookup during the current Troubleshooting Session, shown separately from the browsed Address Space.
+_Avoid_: Jump Results, Found Nodes, Lookup History

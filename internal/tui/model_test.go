@@ -808,6 +808,104 @@ func TestWatchlistScrollsWhenFocused(t *testing.T) {
 	}
 }
 
+func TestDirectNodeIDLookupRequiresConnection(t *testing.T) {
+	model := NewModel(Dependencies{Client: &fakeClient{}})
+	model.connectionModalOpen = false
+
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	view := updated.(Model).View()
+
+	if !strings.Contains(view, "connect before Direct NodeId Lookup") {
+		t.Fatalf("expected lookup to require connection:\n%s", view)
+	}
+}
+
+func TestDirectNodeIDLookupSelectsVariableAndStartsInspection(t *testing.T) {
+	updates := make(chan opcua.LiveValue, 1)
+	client := &fakeClient{
+		lookupNodes:   map[string]opcua.AddressNode{"ns=2;s=Temperature": {NodeID: "ns=2;s=Temperature", DisplayName: "Temperature", BrowseName: "2:Temperature", NodeClass: "Variable"}},
+		subscriptions: map[string]chan opcua.LiveValue{"ns=2;s=Temperature": updates},
+	}
+	model := NewModel(Dependencies{Client: client})
+	markModelConnected(&model)
+	model.connectionModalOpen = false
+
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	for _, r := range "ns=2;s=Temperature" {
+		updated, _ = updated.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	updated, cmd := updated.(Model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected lookup command")
+	}
+	msg := cmd()
+	lookup, ok := msg.(lookupNodeMsg)
+	if !ok {
+		t.Fatalf("expected lookupNodeMsg, got %T", msg)
+	}
+	if lookup.Err != nil || client.lookedUp != "ns=2;s=Temperature" {
+		t.Fatalf("lookup msg=%#v lookedUp=%q", lookup, client.lookedUp)
+	}
+
+	updated, cmd = updated.(Model).Update(lookup)
+	model = updated.(Model)
+	view := model.View()
+	if !strings.Contains(view, "Lookup Results") || !strings.Contains(view, "Temperature") {
+		t.Fatalf("expected lookup result in Address Space:\n%s", view)
+	}
+	selected, ok := model.inspections.Selected()
+	if !ok || selected.Node.NodeID != "ns=2;s=Temperature" || !selected.Subscribing {
+		t.Fatalf("expected lookup variable to start inspection, selected=%#v ok=%t", selected, ok)
+	}
+	if cmd == nil {
+		t.Fatal("expected subscription/detail commands")
+	}
+}
+
+func TestDirectNodeIDLookupFailureStaysInPrompt(t *testing.T) {
+	model := NewModel(Dependencies{Client: &fakeClient{lookupNodes: map[string]opcua.AddressNode{}}})
+	markModelConnected(&model)
+	model.connectionModalOpen = false
+
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	for _, r := range "not-a-nodeid" {
+		updated, _ = updated.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	updated, cmd := updated.(Model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, _ = updated.(Model).Update(cmd())
+	model = updated.(Model)
+	view := model.View()
+
+	if !model.lookupPromptOpen || !strings.Contains(view, "Lookup failed") || !strings.Contains(view, "not-a-nodeid") {
+		t.Fatalf("expected lookup prompt to stay open with inline error:\n%s", view)
+	}
+}
+
+func TestLookupResultExpandsByBrowsingFromLookupNode(t *testing.T) {
+	client := &fakeClient{
+		lookupNodes: map[string]opcua.AddressNode{"ns=2;s=Pump": {NodeID: "ns=2;s=Pump", DisplayName: "Pump", NodeClass: "Object"}},
+		children:    map[string][]opcua.AddressNode{"ns=2;s=Pump": {{NodeID: "ns=2;s=Pump.Speed", DisplayName: "Speed", NodeClass: "Variable"}}},
+	}
+	model := NewModel(Dependencies{Client: client})
+	markModelConnected(&model)
+	model.connectionModalOpen = false
+
+	updated, _ := model.Update(lookupNodeMsg{NodeID: "ns=2;s=Pump", Node: client.lookupNodes["ns=2;s=Pump"]})
+	updated, cmd := updated.(Model).Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected lookup result browse command")
+	}
+	browse := cmd().(browseChildrenMsg)
+	if browse.ParentNodeID != "ns=2;s=Pump" {
+		t.Fatalf("browsed parent = %q", browse.ParentNodeID)
+	}
+	updated, _ = updated.(Model).Update(browse)
+	view := updated.(Model).View()
+	if !strings.Contains(view, "Lookup Results") || !strings.Contains(view, "Speed") {
+		t.Fatalf("expected browsed child below Lookup Result:\n%s", view)
+	}
+}
+
 func TestInitDiscoversEndpointWhenProvided(t *testing.T) {
 	client := &fakeClient{endpoints: []opcua.Endpoint{{SecurityMode: "None", SecurityPolicy: "None"}}}
 	model := NewModel(Dependencies{Client: client, Launch: app.LaunchOptions{Endpoint: "opc.tcp://localhost:4840"}})
@@ -826,9 +924,11 @@ func TestInitDiscoversEndpointWhenProvided(t *testing.T) {
 
 type fakeClient struct {
 	discovered    string
+	lookedUp      string
 	endpoints     []opcua.Endpoint
 	connected     opcua.ConnectRequest
 	children      map[string][]opcua.AddressNode
+	lookupNodes   map[string]opcua.AddressNode
 	details       map[string]opcua.NodeDetails
 	subscriptions map[string]chan opcua.LiveValue
 }
@@ -841,6 +941,18 @@ func (f *fakeClient) DiscoverEndpoints(ctx context.Context, endpoint string) ([]
 func (f *fakeClient) Connect(ctx context.Context, request opcua.ConnectRequest) error {
 	f.connected = request
 	return nil
+}
+
+func (f *fakeClient) LookupNode(ctx context.Context, nodeID string) (opcua.AddressNode, error) {
+	f.lookedUp = nodeID
+	if f.lookupNodes == nil {
+		return opcua.AddressNode{}, fmt.Errorf("lookup failed: %s", nodeID)
+	}
+	node, ok := f.lookupNodes[nodeID]
+	if !ok {
+		return opcua.AddressNode{}, fmt.Errorf("lookup failed: %s", nodeID)
+	}
+	return node, nil
 }
 
 func (f *fakeClient) BrowseChildren(ctx context.Context, nodeID string) ([]opcua.AddressNode, error) {
